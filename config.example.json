@@ -1,0 +1,22 @@
+{
+  "enable_selection_mode": true,
+  "enable_alt_hover_mode": true,
+  "hover_delay_ms": 150,
+  "hide_margin_px": 10,
+  "enable_online_fallback": true,
+  "online_timeout_sec": 2.5,
+  "llm_api_base": "",
+  "llm_api_key": "",
+  "llm_model": "deepseek-chat",
+  "terminal_processes": [
+    "windowsterminal.exe",
+    "powershell.exe",
+    "pwsh.exe",
+    "cmd.exe",
+    "conhost.exe",
+    "mintty.exe",
+    "alacritty.exe",
+    "wezterm-gui.exe",
+    "hyper.exe"
+  ]
+}
