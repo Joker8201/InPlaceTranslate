@@ -26,6 +26,7 @@ class OcrWordBox:
     y: int
     w: int
     h: int
+    line_text: str = ""
 
 
 @dataclass
@@ -38,6 +39,7 @@ class LocatedTarget:
     bg_hex: str
     fg_hex: str
     border_hex: str
+    context: str = ""
 
 
 def _rgb_to_hex(r: int, g: int, b: int) -> str:
@@ -164,6 +166,7 @@ class WindowsOcrLocator:
 
         boxes: list[OcrWordBox] = []
         for line in result.lines:
+            line_text = getattr(line, "text", "") or " ".join(w.text for w in line.words)
             for word in line.words:
                 rect = word.bounding_rect
                 boxes.append(
@@ -173,6 +176,7 @@ class WindowsOcrLocator:
                         y=int(round(rect.y / scale)),
                         w=max(1, int(round(rect.width / scale))),
                         h=max(1, int(round(rect.height / scale))),
+                        line_text=line_text.strip(),
                     )
                 )
         return boxes
@@ -227,6 +231,7 @@ class WindowsOcrLocator:
             bg_hex=bg_hex,
             fg_hex=fg_hex,
             border_hex=border_hex,
+            context=best.line_text,
         )
 
     def locate_selection_box(
@@ -282,6 +287,7 @@ class WindowsOcrLocator:
             except Exception:
                 matched_boxes = []
 
+        context_text = ""
         if matched_boxes:
             lx = min(b.x for b in matched_boxes)
             ly = min(b.y for b in matched_boxes)
@@ -289,6 +295,12 @@ class WindowsOcrLocator:
             by = max(b.y + b.h for b in matched_boxes)
             box_w = max(12, rx - lx)
             box_h = max(16, by - ly)
+            # 收集不重复的所在行上下文（最多前 2 行）
+            seen_lines: list[str] = []
+            for b in matched_boxes:
+                if b.line_text and b.line_text not in seen_lines:
+                    seen_lines.append(b.line_text)
+            context_text = " ".join(seen_lines[:2])
         else:
             # 降级：用鼠标起止点估算矩形
             lx = max(0, left - origin_x)
@@ -306,4 +318,5 @@ class WindowsOcrLocator:
             bg_hex=bg_hex,
             fg_hex=fg_hex,
             border_hex=border_hex,
+            context=context_text,
         )

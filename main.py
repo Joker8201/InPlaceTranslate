@@ -28,6 +28,8 @@ from win_utils import (
     enable_dpi_awareness,
     get_foreground_process_name,
     grab_selected_text_via_copy,
+    is_autostart_enabled,
+    set_autostart,
 )
 
 
@@ -123,8 +125,40 @@ class InPlaceTranslateController:
         if target is None:
             return
 
-        translated = self.translator.translate(target.text)
-        if not translated:
+        # 阶段 1：毫秒级首帧立刻出字（命中 AI 缓存直接一步到位；否则先出离线词典零等待）
+        instant_zh, is_final = self.translator.translate_instant(
+            target.text, context=target.context
+        )
+        if instant_zh:
+            with self._lock:
+                if seq != self._trigger_seq or not self._alt_pressed:
+                    return
+                self._active_mode = "hover"
+
+            self.overlay.show(
+                OverlaySpec(
+                    text=instant_zh,
+                    x=target.x,
+                    y=target.y,
+                    w=target.w,
+                    h=target.h,
+                    bg_hex=target.bg_hex,
+                    fg_hex=target.fg_hex,
+                    border_hex=target.border_hex,
+                )
+            )
+            _safe_log(
+                f"[hover:instant] '{target.text}' -> '{instant_zh}' @ ({target.x},{target.y},{target.w}x{target.h})"
+            )
+
+        if is_final:
+            return
+
+        # 阶段 2：后台静默请 AI 结合上下文精修，并自动写入永久缓存；若鼠标未移开则原地无感刷新
+        refined_zh = self.translator.translate_online_refine(
+            target.text, context=target.context
+        )
+        if not refined_zh or refined_zh == instant_zh:
             return
 
         with self._lock:
@@ -134,7 +168,7 @@ class InPlaceTranslateController:
 
         self.overlay.show(
             OverlaySpec(
-                text=translated,
+                text=refined_zh,
                 x=target.x,
                 y=target.y,
                 w=target.w,
@@ -144,7 +178,9 @@ class InPlaceTranslateController:
                 border_hex=target.border_hex,
             )
         )
-        _safe_log(f"[hover] '{target.text}' -> '{translated}' @ ({target.x},{target.y},{target.w}x{target.h})")
+        _safe_log(
+            f"[hover:ai] '{target.text}' -> '{refined_zh}' @ ({target.x},{target.y},{target.w}x{target.h})"
+        )
 
     def _run_selection_lookup(
         self, seq: int, sx: int, sy: int, ex: int, ey: int
@@ -164,17 +200,45 @@ class InPlaceTranslateController:
         if not selected:
             return
 
-        translated = self.translator.translate(selected)
-        if not translated:
-            return
-
-        with self._lock:
-            if seq != self._trigger_seq:
-                return
-
         try:
             target = self.locator.locate_selection_box(sx, sy, ex, ey, selected)
         except Exception:
+            return
+
+        # 阶段 1：毫秒级首帧秒出
+        instant_zh, is_final = self.translator.translate_instant(
+            selected, context=target.context
+        )
+        if instant_zh:
+            with self._lock:
+                if seq != self._trigger_seq:
+                    return
+                self._active_mode = "selection"
+
+            self.overlay.show(
+                OverlaySpec(
+                    text=instant_zh,
+                    x=target.x,
+                    y=target.y,
+                    w=target.w,
+                    h=target.h,
+                    bg_hex=target.bg_hex,
+                    fg_hex=target.fg_hex,
+                    border_hex=target.border_hex,
+                )
+            )
+            _safe_log(
+                f"[selection:instant] '{selected}' -> '{instant_zh}' @ ({target.x},{target.y},{target.w}x{target.h})"
+            )
+
+        if is_final:
+            return
+
+        # 阶段 2：后台 AI 结合上下文精修并缓存；若选区未取消则原地无感刷新
+        refined_zh = self.translator.translate_online_refine(
+            selected, context=target.context
+        )
+        if not refined_zh or refined_zh == instant_zh:
             return
 
         with self._lock:
@@ -184,7 +248,7 @@ class InPlaceTranslateController:
 
         self.overlay.show(
             OverlaySpec(
-                text=translated,
+                text=refined_zh,
                 x=target.x,
                 y=target.y,
                 w=target.w,
@@ -194,7 +258,9 @@ class InPlaceTranslateController:
                 border_hex=target.border_hex,
             )
         )
-        _safe_log(f"[selection] '{selected}' -> '{translated}' @ ({target.x},{target.y},{target.w}x{target.h})")
+        _safe_log(
+            f"[selection:ai] '{selected}' -> '{refined_zh}' @ ({target.x},{target.y},{target.w}x{target.h})"
+        )
 
     def _on_mouse_move(self, x: int, y: int) -> None:
         self._cursor_x = x
@@ -317,16 +383,48 @@ def main() -> None:
         icon.icon = _create_tray_icon_image(controller.paused)
 
     def on_toggle_selection(icon: pystray.Icon, item: pystray.MenuItem) -> None:
-        config.enable_selection_mode = not config.enable_selection_mode
-        save_config(config)
+        controller.config.enable_selection_mode = not controller.config.enable_selection_mode
+        save_config(controller.config)
 
     def on_toggle_alt_hover(icon: pystray.Icon, item: pystray.MenuItem) -> None:
-        config.enable_alt_hover_mode = not config.enable_alt_hover_mode
-        save_config(config)
+        controller.config.enable_alt_hover_mode = not controller.config.enable_alt_hover_mode
+        save_config(controller.config)
+
+    def on_toggle_prefer_ai(icon: pystray.Icon, item: pystray.MenuItem) -> None:
+        controller.config.prefer_ai = not controller.config.prefer_ai
+        save_config(controller.config)
+        controller.translator.reload_config(controller.config)
+        _safe_log(f"[配置] AI 优先模式已{'开启' if controller.config.prefer_ai else '关闭'}")
+
+    def on_toggle_pos(icon: pystray.Icon, item: pystray.MenuItem) -> None:
+        controller.config.show_part_of_speech = not controller.config.show_part_of_speech
+        save_config(controller.config)
+        controller.translator.reload_config(controller.config)
+        _safe_log(f"[配置] 显示词性已{'开启' if controller.config.show_part_of_speech else '关闭'}")
+
+    def on_reload_config(icon: pystray.Icon, item: pystray.MenuItem) -> None:
+        new_cfg = load_config()
+        controller.config = new_cfg
+        controller.translator.reload_config(new_cfg)
+        _safe_log(
+            f"[配置] 已热重载 config.json (prefer_ai={new_cfg.prefer_ai}, provider={new_cfg.llm_provider}, model={new_cfg.llm_model})"
+        )
+
+    def on_clear_ai_cache(icon: pystray.Icon, item: pystray.MenuItem) -> None:
+        removed = controller.translator.clear_ai_cache()
+        _safe_log(f"[缓存] 已清理 {removed} 条 AI 本地缓存")
+
+    def on_toggle_autostart(icon: pystray.Icon, item: pystray.MenuItem) -> None:
+        target_state = not is_autostart_enabled()
+        ok = set_autostart(target_state)
+        if ok:
+            _safe_log(f"[配置] 开机自动启动已{'开启' if target_state else '关闭'}")
+        else:
+            _safe_log("[配置] 修改开机自动启动失败")
 
     def on_open_config(icon: pystray.Icon, item: pystray.MenuItem) -> None:
         if not CONFIG_PATH.exists():
-            save_config(config)
+            save_config(controller.config)
         os.startfile(str(CONFIG_PATH))
 
     def on_quit(icon: pystray.Icon, item: pystray.MenuItem) -> None:
@@ -348,15 +446,32 @@ def main() -> None:
             pystray.MenuItem(
                 "划词松手原位覆盖",
                 on_toggle_selection,
-                checked=lambda item: config.enable_selection_mode,
+                checked=lambda item: controller.config.enable_selection_mode,
             ),
             pystray.MenuItem(
                 "Alt + 悬停原位覆盖",
                 on_toggle_alt_hover,
-                checked=lambda item: config.enable_alt_hover_mode,
+                checked=lambda item: controller.config.enable_alt_hover_mode,
+            ),
+            pystray.MenuItem(
+                "AI 优先模式 (永久缓存)",
+                on_toggle_prefer_ai,
+                checked=lambda item: controller.config.prefer_ai,
+            ),
+            pystray.MenuItem(
+                "显示单词词性 (n./v./adj.)",
+                on_toggle_pos,
+                checked=lambda item: controller.config.show_part_of_speech,
+            ),
+            pystray.MenuItem(
+                "开机自动启动",
+                on_toggle_autostart,
+                checked=lambda item: is_autostart_enabled(),
             ),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem("打开配置文件 (config.json)", on_open_config),
+            pystray.MenuItem("重新加载配置", on_reload_config),
+            pystray.MenuItem("清理 AI 缓存", on_clear_ai_cache),
             pystray.MenuItem("退出", on_quit),
         ),
     )

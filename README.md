@@ -6,14 +6,26 @@
 
 ---
 
+## 效果演示
+
+https://github.com/Joker8201/InPlaceTranslate/raw/main/assets/demo.mp4
+
+> 若浏览器未自动内联播放，可直接点击查看 [assets/demo.mp4](assets/demo.mp4)。
+
+---
+
 ## 核心特性
 
 - **双模式触发**
   - **划词松手原位覆盖**：拖选文本或双击生词，松手即在原位盖出中文；移开/点击/打字/滚轮瞬间消失。
   - **`Alt` + 悬停原位覆盖**：按住 `Alt` 将鼠标停在生词上（默认 150ms），免划词直接原位覆盖；松开 `Alt` 或移开瞬间恢复。
 - **像素级主题融合**：自动采样目标词外缘像素颜色，无缝融入深色/浅色 IDE 主题，鼠标事件完全穿透。
-- **极速本地 OCR**：调用 Windows 10/11 原生 `Windows.Media.Ocr`（无需下载庞大模型，热识别 ~5ms）。
-- **本地 77 万词库秒查 + 在线兜底**：首次启动自动在后台构建开源 ECDICT SQLite 离线词库（查词 < 1ms），支持 `camelCase` / `snake_case` 代码标识符自动拆词；离线未命中自动走在线翻译或自定义 OpenAI 兼容大模型 API。
+- **极速本地 OCR + 所在行上下文感知**：调用 Windows 10/11 原生 `Windows.Media.Ocr`（热识别 ~5ms），同时提取目标词所在整行上下文发给 AI 消歧（比如 `friends` 在社交语境翻“好友”，在剧集语境才翻“老友记”）。
+- **两段式零等待 + AI 永久缓存**：
+  - **首帧 < 1ms 瞬出**：命中本地 `data/ai_cache.db`（邻词稳定指纹，免疫截屏边缘抖动）直接 0.3ms 一步到位；未命中先出本地 77 万离线词库零等待。
+  - **AI 后台原地无感精修**：后台请求 Google Gemini（原生支持 `gemini-3.5-flash-lite` + `thinkingLevel: minimal` 省费加速）或 OpenAI 兼容模型，返回后原地刷新并永久存盘。
+- **单词词性显示**：单个英文单词自动附带极简词性缩写（如 `n. 好友`、`v. 派发`、`adj. 临时性`），复合代码标识符和短句保持简洁，托盘可一键开关。
+- **开机自动启动 & 一键清理缓存**：右键托盘图标可直接开关开机自启（写入当前用户 `HKCU\...\Run`，无黑框、无需管理员权限）、热重载配置或一键清理 AI 缓存。
 - **终端防误杀**：在 Windows Terminal / PowerShell / CMD 等终端窗口中自动禁用划词 `Ctrl+C`，避免误杀正在运行的命令。
 
 ---
@@ -22,8 +34,9 @@
 
 ### 方式一：直接下载免安装 `.exe`（推荐）
 1. 前往本仓库的 **Releases** 页面下载 `InPlaceTranslate.exe`。
-2. 放在任意文件夹中双击运行（右下角系统托盘出现绿色 `T` 图标）。
+2. 放在任意固定文件夹中双击运行（右下角系统托盘出现绿色 `T` 图标）。
 3. 首次运行会自动在同级目录生成 `config.json`，并在后台下载构建离线词库 `data/dict.db`（约 30 秒，构建前已内置常用编程词与在线兜底，可立即使用）。
+4. 右键托盘图标勾选 **开机自动启动** 即可常驻。
 
 ### 方式二：源码运行（需 Python 3.12+ / `uv`）
 ```powershell
@@ -35,10 +48,24 @@ uv run python main.py
 
 ## 配置说明（`config.json`）
 
-右键托盘图标 -> **打开配置文件**，可自定义：
+右键托盘图标 -> **打开配置文件**，改完保存后再点托盘里的 **重新加载配置** 即可热生效（无需重启）：
 - `enable_selection_mode` / `enable_alt_hover_mode`：开关双模式
 - `hover_delay_ms`：`Alt` 悬停触发延迟（毫秒）
-- `llm_api_base` / `llm_api_key` / `llm_model`：可选接入任意 OpenAI 兼容大模型（如 DeepSeek、通义千问、智谱、OpenAI、Ollama）作为在线兜底
+- `prefer_ai`：**AI 优先 + 永久本地缓存**（`true` 时两段式瞬出 + AI 结合上下文精修并永久缓存到 `data/ai_cache.db`）
+- `show_part_of_speech`：单个英文单词是否显示词性缩写（如 `n.` / `v.` / `adj.`）
+- **接入 Google Gemini API（推荐 `gemini-3.5-flash-lite`）**：
+  ```json
+  {
+    "prefer_ai": true,
+    "llm_provider": "gemini",
+    "llm_api_base": "https://generativelanguage.googleapis.com",
+    "llm_api_key": "你的_GEMINI_API_KEY",
+    "llm_model": "gemini-3.5-flash-lite",
+    "gemini_disable_thinking": true
+  }
+  ```
+  - `gemini_disable_thinking: true` 会自动最小化/关闭思考 Token（Gemini 3.x 用 `thinkingLevel: "minimal"`，2.5 用 `thinkingBudget: 0`），显著降低延迟并省 50%~80% 输出费用。
+- **接入 OpenAI / DeepSeek / 通义千问 / Ollama 等**：将 `llm_provider` 改为 `"openai"`，填入对应的 `llm_api_base`（含 `/v1`）、`llm_api_key` 和 `llm_model` 即可。
 
 ---
 
@@ -54,6 +81,6 @@ uv run pyinstaller --noconfirm InPlaceTranslate.spec
 
 推送 `v*` 格式的 Git 标签即可触发 GitHub Actions 自动在 Windows Runner 上编译打包并发布 Release：
 ```powershell
-git tag v0.1.0
-git push origin v0.1.0
+git tag v0.2.0
+git push origin v0.2.0
 ```

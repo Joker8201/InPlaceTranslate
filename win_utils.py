@@ -2,10 +2,15 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.wintypes as wt
+import sys
 import threading
 import time
+import winreg
+from pathlib import Path
 
 _CLIPBOARD_LOCK = threading.Lock()
+_RUN_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
+_AUTOSTART_APP_NAME = "InPlaceTranslate"
 
 user32 = ctypes.windll.user32
 kernel32 = ctypes.windll.kernel32
@@ -249,3 +254,45 @@ def grab_selected_text_via_copy() -> str:
                 time.sleep(0.01)
 
         return selected.strip()
+
+
+def get_autostart_command() -> str:
+    """根据当前运行方式生成无黑框的开机自启命令行（兼容 .exe 与源码模式）。"""
+    if getattr(sys, "frozen", False):
+        return f'"{Path(sys.executable).resolve()}"'
+
+    main_py = Path(__file__).resolve().parent / "main.py"
+    exe_path = Path(sys.executable).resolve()
+    pythonw = exe_path.with_name("pythonw.exe")
+    launcher = pythonw if pythonw.exists() else exe_path
+    return f'"{launcher}" "{main_py}"'
+
+
+def is_autostart_enabled(app_name: str = _AUTOSTART_APP_NAME) -> bool:
+    """检查当前用户是否已开启 Windows 开机自启（HKCU Run）。"""
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _RUN_REG_PATH, 0, winreg.KEY_READ) as key:
+            val, _ = winreg.QueryValueEx(key, app_name)
+            return bool(str(val).strip())
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return False
+
+
+def set_autostart(enabled: bool, app_name: str = _AUTOSTART_APP_NAME) -> bool:
+    """开启或关闭当前用户的 Windows 开机自启（无需管理员权限）。"""
+    try:
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER, _RUN_REG_PATH, 0, winreg.KEY_SET_VALUE
+        ) as key:
+            if enabled:
+                winreg.SetValueEx(key, app_name, 0, winreg.REG_SZ, get_autostart_command())
+            else:
+                try:
+                    winreg.DeleteValue(key, app_name)
+                except FileNotFoundError:
+                    pass
+        return True
+    except OSError:
+        return False
