@@ -8,7 +8,7 @@ from statistics import median
 from typing import Optional
 
 import mss
-from PIL import Image
+from PIL import Image, ImageOps
 from winrt.windows.globalization import Language
 from winrt.windows.graphics.imaging import (
     BitmapAlphaMode,
@@ -182,7 +182,26 @@ class WindowsOcrLocator:
         return boxes
 
     def recognize_region(self, img: Image.Image) -> list[OcrWordBox]:
-        return self._loop.run_until_complete(self._ocr_image_async(img))
+        boxes = self._loop.run_until_complete(self._ocr_image_async(img))
+        if boxes:
+            return boxes
+        # 深底白字/低对比度高亮选区兜底：反色成白底黑字 + 留白重试一次 OCR
+        border = 10
+        inv = ImageOps.expand(ImageOps.invert(img.convert("RGB")), border=border, fill=(255, 255, 255))
+        retry_boxes = self._loop.run_until_complete(self._ocr_image_async(inv))
+        adjusted: list[OcrWordBox] = []
+        for b in retry_boxes:
+            adjusted.append(
+                OcrWordBox(
+                    text=b.text,
+                    x=max(0, b.x - border),
+                    y=max(0, b.y - border),
+                    w=b.w,
+                    h=b.h,
+                    line_text=b.line_text,
+                )
+            )
+        return adjusted
 
     def locate_word_at_cursor(self, cursor_x: int, cursor_y: int) -> Optional[LocatedTarget]:
         """悬停模式：在鼠标周围极小区域内极速 OCR，找出光标正下方的单词及像素框。"""

@@ -13,18 +13,21 @@ import requests
 from config import AI_CACHE_DB_PATH, DATA_DIR, DICT_DB_PATH, AppConfig
 
 AI_SYSTEM_PROMPT_WITH_POS = (
-    "你是代码与技术文档的原位覆盖英译中引擎。只输出【目标词/句】最简短、精准的中文译文"
-    "（单词、缩写或代码标识符尽量2~6字，短句保持简练），不要任何解释、音标、括号注释或原文。"
+    "你是代码与技术文档的原位覆盖英译中引擎。只输出【目标词/句】本身的极简中文译文"
+    "（单词尽量2~4字，短句保持简练），不要任何解释、音标、括号注释或原文。"
     "若目标是单个英文单词，请在译文前加极简英文词性缩写（如 n. 好友、v. 派发、adj. 暂时的、adv. 立即）；"
     "若目标是短语、句子、文件名或复合代码标识符/常量缩写，直接输出中文，不要加词性。"
-    "如果提供了所在行上下文，请严格结合上下文判断词性与词义，但只输出目标词本身的译文，不要翻译整行上下文。"
+    "如果提供了所在行上下文，上下文仅用于判断词性与消歧，【严禁】把目标词前后的修饰词或搭配词拼进译文！"
+    "例如：上下文为 'geographical barriers'、目标词为 'barriers' 时，只输出 'n. 障碍'，绝不能输出 '地理障碍'或'地理屏障'；"
+    "上下文为 'online shopping'、目标词为 'shopping' 时，只输出 'n. 购物'，绝不能输出 '线上购物'。"
     "优先按计算机/软件工程/学术专业语境翻译；若存在明显OCR误识（如把l认成1或t），自动纠偏后输出正确中文。"
 )
 
 AI_SYSTEM_PROMPT_NO_POS = (
-    "你是代码与技术文档的原位覆盖英译中引擎。只输出【目标词/句】最简短、精准的中文译文"
-    "（单词、缩写或代码标识符尽量2~6字，短句保持简练），不要任何解释、音标、括号注释或原文。"
-    "如果提供了所在行上下文，请严格结合上下文判断词义，但只输出目标词本身的译文，不要翻译整行上下文。"
+    "你是代码与技术文档的原位覆盖英译中引擎。只输出【目标词/句】本身的极简中文译文"
+    "（单词尽量2~4字，短句保持简练），不要任何解释、音标、括号注释或原文。"
+    "如果提供了所在行上下文，上下文仅用于消歧，【严禁】把目标词前后的修饰词或搭配词拼进译文！"
+    "例如：上下文为 'geographical barriers'、目标词为 'barriers' 时，只输出 '障碍'，绝不能输出 '地理障碍'或'地理屏障'。"
     "优先按计算机/软件工程/学术专业语境翻译缩写与驼峰/下划线命名；"
     "若输入存在明显OCR误识（如把l认成1或t），请自动纠偏后直接给出正确中文。"
 )
@@ -618,19 +621,27 @@ class HybridTranslator:
             if row and row[0]:
                 return _clean_compact_zh(row[0], include_pos=include_pos)
 
-        # OCR 常见等宽字体轻纠偏（仅在原词未命中时尝试：如 profi1e -> profile）
+        # OCR 常见等宽字体与选中光标竖线轻纠偏（仅在原词未命中时尝试：如 profi1e -> profile, barriersl -> barriers）
+        ocr_fixes: list[str] = []
         if any(ch in low for ch in ("1", "0")):
             fixed = re.sub(r"(?<=[a-z])1(?=[a-z])", "l", low)
             fixed = re.sub(r"(?<=[a-z])0(?=[a-z])", "o", fixed)
             if fixed != low:
-                if fixed in BUILTIN_FALLBACK_DICT:
-                    return BUILTIN_FALLBACK_DICT[fixed]
-                for cand in _lemmatize_candidates(fixed):
-                    row = cur.execute(
-                        "SELECT zh FROM words WHERE word = ? LIMIT 1", (cand,)
-                    ).fetchone()
-                    if row and row[0]:
-                        return _clean_compact_zh(row[0], include_pos=include_pos)
+                ocr_fixes.append(fixed)
+        if len(low) >= 4 and low.endswith(("l", "1", "i")):
+            ocr_fixes.append(low[:-1])
+        if len(low) >= 4 and low.startswith(("l", "1")):
+            ocr_fixes.append(low[1:])
+
+        for fixed in ocr_fixes:
+            if fixed in BUILTIN_FALLBACK_DICT:
+                return BUILTIN_FALLBACK_DICT[fixed]
+            for cand in _lemmatize_candidates(fixed):
+                row = cur.execute(
+                    "SELECT zh FROM words WHERE word = ? LIMIT 1", (cand,)
+                ).fetchone()
+                if row and row[0]:
+                    return _clean_compact_zh(row[0], include_pos=include_pos)
         return None
 
     def lookup_offline(self, text: str) -> Optional[str]:
@@ -663,6 +674,21 @@ class HybridTranslator:
                         translated_parts.append(p)
                 if hit_count > 0:
                     return "".join(translated_parts)
+        else:
+            # 3. 若是 2~5 词的短语（如 geographical barriers），毫秒级离线逐词拼出首帧，避免划词干等 AI
+            words = re.findall(r"[A-Za-z][A-Za-z'-]*", cleaned)
+            if 2 <= len(words) <= 5:
+                pieces: list[str] = []
+                hits = 0
+                for w in words:
+                    zh = self._lookup_exact_offline(w, include_pos=False)
+                    if zh:
+                        pieces.append(zh.split("·")[0])
+                        hits += 1
+                    else:
+                        pieces.append(w)
+                if hits > 0:
+                    return "".join(pieces)
 
         return None
 
