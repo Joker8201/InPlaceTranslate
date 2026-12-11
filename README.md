@@ -8,9 +8,11 @@
 
 ## 效果演示
 
-https://github.com/Joker8201/InPlaceTranslate/raw/main/assets/demo.mp4
+**Alt + 悬停 / 划词原位覆盖（移开瞬间恢复原文）：**
 
-> 若浏览器未自动内联播放，可直接点击查看 [assets/demo.mp4](assets/demo.mp4)。
+![效果演示 1](assets/demo1.gif)
+
+![效果演示 2](assets/demo2.gif)
 
 ---
 
