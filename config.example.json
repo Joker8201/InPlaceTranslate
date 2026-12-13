@@ -1,6 +1,7 @@
 {
   "enable_selection_mode": true,
   "enable_alt_hover_mode": true,
+  "hover_hotkey": "alt",
   "hover_delay_ms": 150,
   "hide_margin_px": 10,
   "prefer_ai": true,

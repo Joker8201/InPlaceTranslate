@@ -22,8 +22,10 @@ class AppConfig:
     # 双模式开关
     enable_selection_mode: bool = True
     enable_alt_hover_mode: bool = True
+    # 悬停触发快捷键（支持单键/组合键/鼠标侧键，如 "alt"、"ctrl"、"shift"、"ctrl+alt"、"ctrl+shift"、"f2"、"alt+q"、"mouse_x1"、"mouse_x2"）
+    hover_hotkey: str = "alt"
 
-    # Alt + 悬停的停顿触发延迟（毫秒）
+    # 悬停触发的停顿延迟（毫秒）
     hover_delay_ms: int = 150
     # 鼠标移出遮罩区域多少像素后自动隐藏（防微抖）
     hide_margin_px: int = 10

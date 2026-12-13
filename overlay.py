@@ -4,7 +4,7 @@ import queue
 import tkinter as tk
 from dataclasses import dataclass
 from tkinter import font as tkfont
-from typing import Optional
+from typing import Callable, Optional
 
 from win_utils import make_window_click_through_topmost
 
@@ -21,6 +21,13 @@ class OverlaySpec:
     border_hex: str
 
 
+@dataclass
+class HotkeyDialogSpec:
+    current_hotkey: str
+    on_save: Callable[[str], None]
+    on_close: Callable[[], None]
+
+
 class InPlaceOverlayApp:
     """
     运行在主线程的零抢焦、鼠标穿透、原位无缝覆盖遮罩窗口。
@@ -29,13 +36,19 @@ class InPlaceOverlayApp:
     """
 
     def __init__(self) -> None:
-        self._cmd_queue: queue.Queue[tuple[str, Optional[OverlaySpec]]] = queue.Queue()
+        self._cmd_queue: queue.Queue[tuple[str, object]] = queue.Queue()
         self._root = tk.Tk()
         self._root.withdraw()
 
         self._popup: Optional[tk.Toplevel] = None
         self._visible = False
         self._current_rect: Optional[tuple[int, int, int, int]] = None
+
+        # 快捷键图形录制弹窗状态
+        self._hotkey_win: Optional[tk.Toplevel] = None
+        self._hotkey_display_var: Optional[tk.StringVar] = None
+        self._hotkey_raw_spec: str = ""
+        self._hotkey_on_close: Optional[Callable[[], None]] = None
 
     @property
     def is_visible(self) -> bool:
@@ -50,6 +63,12 @@ class InPlaceOverlayApp:
 
     def hide(self) -> None:
         self._cmd_queue.put(("hide", None))
+
+    def open_hotkey_dialog(self, spec: HotkeyDialogSpec) -> None:
+        self._cmd_queue.put(("open_hotkey_dialog", spec))
+
+    def update_recorded_hotkey(self, display_text: str, raw_spec: str) -> None:
+        self._cmd_queue.put(("update_recorded_hotkey", (display_text, raw_spec)))
 
     def quit(self) -> None:
         self._cmd_queue.put(("quit", None))
@@ -146,21 +165,183 @@ class InPlaceOverlayApp:
         if self._visible or self._popup is not None:
             self._destroy_popup()
 
+    def _close_hotkey_dialog(self) -> None:
+        cb = self._hotkey_on_close
+        self._hotkey_on_close = None
+        if self._hotkey_win is not None:
+            try:
+                self._hotkey_win.destroy()
+            except Exception:
+                pass
+            self._hotkey_win = None
+        self._hotkey_display_var = None
+        self._hotkey_raw_spec = ""
+        if cb is not None:
+            try:
+                cb()
+            except Exception:
+                pass
+
+    def _handle_open_hotkey_dialog(self, spec: HotkeyDialogSpec) -> None:
+        self._destroy_popup()
+        if self._hotkey_win is not None:
+            try:
+                self._hotkey_win.lift()
+                self._hotkey_win.focus_force()
+                return
+            except Exception:
+                self._close_hotkey_dialog()
+
+        win = tk.Toplevel(self._root)
+        win.title("自定义悬停快捷键")
+        win.configure(bg="#18181b")
+        win.resizable(False, False)
+        win.attributes("-topmost", True)
+
+        self._hotkey_win = win
+        self._hotkey_raw_spec = ""
+        self._hotkey_on_close = spec.on_close
+        self._hotkey_display_var = tk.StringVar(value="请按下任意单键、组合键或鼠标侧键...")
+
+        container = tk.Frame(win, bg="#18181b", padx=28, pady=22)
+        container.pack(fill=tk.BOTH, expand=True)
+
+        tk.Label(
+            container,
+            text=f"当前生效快捷键：{spec.current_hotkey}",
+            bg="#18181b",
+            fg="#a1a1aa",
+            font=("Microsoft YaHei UI", -15),
+        ).pack(pady=(0, 12))
+
+        box = tk.Label(
+            container,
+            textvariable=self._hotkey_display_var,
+            bg="#27272a",
+            fg="#4ade80",
+            font=("Microsoft YaHei UI", -20, "bold"),
+            padx=20,
+            pady=16,
+            relief=tk.SOLID,
+            bd=1,
+            highlightthickness=1,
+            highlightbackground="#3f3f46",
+        )
+        box.pack(fill=tk.X, pady=(0, 10))
+
+        tk.Label(
+            container,
+            text="支持任意单键（Ctrl / Shift / F2 / CapsLock）、组合键（Ctrl + Q）或鼠标侧键",
+            bg="#18181b",
+            fg="#a1a1aa",
+            font=("Microsoft YaHei UI", -13),
+            wraplength=460,
+            justify=tk.CENTER,
+        ).pack(pady=(0, 18))
+
+        btn_row = tk.Frame(container, bg="#18181b")
+        btn_row.pack()
+
+        def _on_save() -> None:
+            raw = self._hotkey_raw_spec.strip()
+            if not raw:
+                if self._hotkey_display_var is not None:
+                    self._hotkey_display_var.set("请先按下要设置的按键再点保存")
+                return
+            spec.on_save(raw)
+            self._close_hotkey_dialog()
+
+        def _on_reset() -> None:
+            self._hotkey_raw_spec = ""
+            if self._hotkey_display_var is not None:
+                self._hotkey_display_var.set("请按下任意单键、组合键或鼠标侧键...")
+
+        tk.Button(
+            btn_row,
+            text="保存生效",
+            command=_on_save,
+            bg="#16a34a",
+            fg="#ffffff",
+            activebackground="#15803d",
+            activeforeground="#ffffff",
+            relief=tk.FLAT,
+            font=("Microsoft YaHei UI", -15, "bold"),
+            padx=20,
+            pady=7,
+            cursor="hand2",
+        ).pack(side=tk.LEFT, padx=8)
+
+        tk.Button(
+            btn_row,
+            text="重新录制",
+            command=_on_reset,
+            bg="#3f3f46",
+            fg="#f4f4f5",
+            activebackground="#52525b",
+            activeforeground="#ffffff",
+            relief=tk.FLAT,
+            font=("Microsoft YaHei UI", -15),
+            padx=16,
+            pady=7,
+            cursor="hand2",
+        ).pack(side=tk.LEFT, padx=8)
+
+        tk.Button(
+            btn_row,
+            text="取消",
+            command=self._close_hotkey_dialog,
+            bg="#27272a",
+            fg="#d4d4d8",
+            activebackground="#3f3f46",
+            activeforeground="#ffffff",
+            relief=tk.FLAT,
+            font=("Microsoft YaHei UI", -15),
+            padx=16,
+            pady=7,
+            cursor="hand2",
+        ).pack(side=tk.LEFT, padx=8)
+
+        # 根据实际控件尺寸自适应窗口宽高并居中，避免高 DPI 缩放下文字被裁切
+        win.update_idletasks()
+        w = max(520, win.winfo_reqwidth())
+        h = max(250, win.winfo_reqheight())
+        sw = self._root.winfo_screenwidth()
+        sh = self._root.winfo_screenheight()
+        x = max(0, (sw - w) // 2)
+        y = max(0, (sh - h) // 2)
+        win.geometry(f"{w}x{h}+{x}+{y}")
+
+        win.protocol("WM_DELETE_WINDOW", self._close_hotkey_dialog)
+        win.lift()
+        win.focus_force()
+
+    def _handle_update_recorded_hotkey(self, display_text: str, raw_spec: str) -> None:
+        if self._hotkey_win is None or self._hotkey_display_var is None:
+            return
+        self._hotkey_raw_spec = raw_spec
+        self._hotkey_display_var.set(display_text)
+
     def _poll_queue(self) -> None:
-        latest_cmd: Optional[tuple[str, Optional[OverlaySpec]]] = None
+        latest_overlay_cmd: Optional[tuple[str, Optional[OverlaySpec]]] = None
         try:
             while True:
                 cmd, payload = self._cmd_queue.get_nowait()
                 if cmd == "quit":
+                    self._close_hotkey_dialog()
                     self._destroy_popup()
                     self._root.destroy()
                     return
-                latest_cmd = (cmd, payload)
+                if cmd == "open_hotkey_dialog" and isinstance(payload, HotkeyDialogSpec):
+                    self._handle_open_hotkey_dialog(payload)
+                elif cmd == "update_recorded_hotkey" and isinstance(payload, tuple):
+                    self._handle_update_recorded_hotkey(payload[0], payload[1])
+                elif cmd in ("show", "hide"):
+                    latest_overlay_cmd = (cmd, payload if isinstance(payload, OverlaySpec) else None)
         except queue.Empty:
             pass
 
-        if latest_cmd is not None:
-            cmd, payload = latest_cmd
+        if latest_overlay_cmd is not None:
+            cmd, payload = latest_overlay_cmd
             if cmd == "show" and payload is not None:
                 self._handle_show(payload)
             elif cmd == "hide":

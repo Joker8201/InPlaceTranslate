@@ -22,7 +22,7 @@ from pynput import keyboard, mouse
 from config import CONFIG_PATH, DICT_DB_PATH, AppConfig, load_config, save_config
 from dict_builder import build_offline_dict
 from ocr_locator import WindowsOcrLocator
-from overlay import InPlaceOverlayApp, OverlaySpec
+from overlay import HotkeyDialogSpec, InPlaceOverlayApp, OverlaySpec
 from translator import HybridTranslator
 from win_utils import (
     enable_dpi_awareness,
@@ -33,6 +33,133 @@ from win_utils import (
 )
 
 
+# 常见按键别名归一化表（支持单键、组合键与鼠标侧键）
+_KEY_ALIASES: dict[str, str] = {
+    "alt": "alt",
+    "alt_l": "alt",
+    "alt_r": "alt",
+    "alt_gr": "alt",
+    "lalt": "alt",
+    "ralt": "alt",
+    "ctrl": "ctrl",
+    "control": "ctrl",
+    "ctrl_l": "ctrl",
+    "ctrl_r": "ctrl",
+    "lctrl": "ctrl",
+    "rctrl": "ctrl",
+    "shift": "shift",
+    "shift_l": "shift",
+    "shift_r": "shift",
+    "lshift": "shift",
+    "rshift": "shift",
+    "win": "cmd",
+    "cmd": "cmd",
+    "cmd_l": "cmd",
+    "cmd_r": "cmd",
+    "super": "cmd",
+    "capslock": "caps_lock",
+    "caps": "caps_lock",
+    "caps_lock": "caps_lock",
+    "esc": "esc",
+    "escape": "esc",
+    "tab": "tab",
+    "space": "space",
+    "mouse_x1": "mouse_x1",
+    "x1": "mouse_x1",
+    "mouse4": "mouse_x1",
+    "mouse_x2": "mouse_x2",
+    "x2": "mouse_x2",
+    "mouse5": "mouse_x2",
+    "mouse_middle": "mouse_middle",
+    "middle": "mouse_middle",
+}
+
+HOVER_HOTKEY_PRESETS: list[tuple[str, str]] = [
+    ("Alt", "alt"),
+    ("Ctrl", "ctrl"),
+    ("Shift", "shift"),
+    ("Ctrl + Alt", "ctrl+alt"),
+    ("Ctrl + Shift", "ctrl+shift"),
+    ("CapsLock", "caps_lock"),
+    ("F2", "f2"),
+    ("鼠标侧键 1 (后退键)", "mouse_x1"),
+    ("鼠标侧键 2 (前进键)", "mouse_x2"),
+]
+
+
+def parse_hotkey_spec(spec: str) -> set[str]:
+    """将配置中的快捷键字符串解析为标准化键集合，例如 'Ctrl+Alt' -> {'ctrl', 'alt'}。"""
+    tokens = [t.strip().lower() for t in (spec or "alt").split("+") if t.strip()]
+    result: set[str] = set()
+    for t in tokens:
+        result.add(_KEY_ALIASES.get(t, t))
+    return result or {"alt"}
+
+
+def normalize_pynput_key(key: keyboard.Key | keyboard.KeyCode) -> Optional[str]:
+    """将 pynput 键盘事件归一化为标准键名，优先使用 Windows VK 码避免 Ctrl 组合产生控制字符。"""
+    if isinstance(key, keyboard.Key):
+        name = (key.name or "").lower()
+        return _KEY_ALIASES.get(name, name) or None
+
+    if isinstance(key, keyboard.KeyCode):
+        vk = getattr(key, "vk", None)
+        if vk is not None:
+            if 65 <= vk <= 90:  # A-Z
+                return chr(vk).lower()
+            if 48 <= vk <= 57:  # 0-9
+                return chr(vk)
+            if 112 <= vk <= 123:  # F1-F12
+                return f"f{vk - 111}"
+        ch = getattr(key, "char", None)
+        if ch and ch.isprintable():
+            return ch.lower()
+    return None
+
+
+def normalize_pynput_mouse_button(button: mouse.Button) -> Optional[str]:
+    if button == mouse.Button.x1:
+        return "mouse_x1"
+    if button == mouse.Button.x2:
+        return "mouse_x2"
+    if button == mouse.Button.middle:
+        return "mouse_middle"
+    return None
+
+
+_DISPLAY_KEY_LABELS: dict[str, str] = {
+    "ctrl": "Ctrl",
+    "alt": "Alt",
+    "shift": "Shift",
+    "cmd": "Win",
+    "caps_lock": "CapsLock",
+    "esc": "Esc",
+    "tab": "Tab",
+    "space": "Space",
+    "mouse_x1": "鼠标侧键 1",
+    "mouse_x2": "鼠标侧键 2",
+    "mouse_middle": "鼠标中键",
+}
+
+_KEY_SORT_ORDER: dict[str, int] = {
+    "ctrl": 0,
+    "alt": 1,
+    "shift": 2,
+    "cmd": 3,
+}
+
+
+def format_hotkey_spec(keys: set[str]) -> tuple[str, str]:
+    """将按键集合格式化为 (人类可读展示文本, 配置文件保存字符串)。"""
+    ordered = sorted(keys, key=lambda k: (_KEY_SORT_ORDER.get(k, 10), k))
+    raw_spec = "+".join(ordered)
+    display_parts = [
+        _DISPLAY_KEY_LABELS.get(k, k.upper() if len(k) <= 3 else k.capitalize())
+        for k in ordered
+    ]
+    return " + ".join(display_parts), raw_spec
+
+
 class InPlaceTranslateController:
     def __init__(self, config: AppConfig, overlay: InPlaceOverlayApp) -> None:
         self.config = config
@@ -41,9 +168,16 @@ class InPlaceTranslateController:
         self.locator = WindowsOcrLocator(scale_factor=2)
 
         self.paused = False
-        self._alt_pressed = False
+        self._hover_required_keys: set[str] = parse_hotkey_spec(config.hover_hotkey)
+        self._pressed_keys: set[str] = set()
+        self._hover_hotkey_active = False
         self._active_mode: Optional[str] = None  # "hover" | "selection"
         self._trigger_seq = 0
+
+        # GUI 快捷键录制状态
+        self._recording_hotkey = False
+        self._record_active_keys: set[str] = set()
+        self._record_chord: set[str] = set()
 
         # 鼠标状态
         self._cursor_x = 0
@@ -95,9 +229,48 @@ class InPlaceTranslateController:
         x0, y0, x1, y1 = rect
         return (x0 - margin) <= x <= (x1 + margin) and (y0 - margin) <= y <= (y1 + margin)
 
+    def update_hover_hotkey(self, spec: str) -> None:
+        self.config.hover_hotkey = spec
+        self._hover_required_keys = parse_hotkey_spec(spec)
+        self._pressed_keys.clear()
+        self._hover_hotkey_active = False
+        self._cancel_hover_timer()
+        if self._active_mode == "hover":
+            self._hide_overlay()
+
+    def start_hotkey_recording(self) -> None:
+        self._hide_overlay()
+        self._cancel_hover_timer()
+        self._recording_hotkey = True
+        self._record_active_keys.clear()
+        self._record_chord.clear()
+
+    def stop_hotkey_recording(self) -> None:
+        self._recording_hotkey = False
+        self._record_active_keys.clear()
+        self._record_chord.clear()
+        self._pressed_keys.clear()
+        self._hover_hotkey_active = False
+
+    def _record_key_down(self, norm_key: str) -> None:
+        # 若此前所有键已全部松开，新按键开启新一轮组合录制
+        if not self._record_active_keys:
+            self._record_chord.clear()
+        self._record_active_keys.add(norm_key)
+        self._record_chord.add(norm_key)
+        display_text, raw_spec = format_hotkey_spec(self._record_chord)
+        self.overlay.update_recorded_hotkey(display_text, raw_spec)
+
+    def _record_key_up(self, norm_key: str) -> None:
+        self._record_active_keys.discard(norm_key)
+
     def _schedule_hover_lookup(self, x: int, y: int) -> None:
         self._cancel_hover_timer()
-        if self.paused or not self.config.enable_alt_hover_mode or not self._alt_pressed:
+        if (
+            self.paused
+            or not self.config.enable_alt_hover_mode
+            or not self._hover_hotkey_active
+        ):
             return
 
         with self._lock:
@@ -111,7 +284,7 @@ class InPlaceTranslateController:
         timer.start()
 
     def _run_hover_lookup(self, seq: int, x: int, y: int) -> None:
-        if self.paused or not self._alt_pressed:
+        if self.paused or not self._hover_hotkey_active:
             return
         with self._lock:
             if seq != self._trigger_seq:
@@ -131,7 +304,7 @@ class InPlaceTranslateController:
         )
         if instant_zh:
             with self._lock:
-                if seq != self._trigger_seq or not self._alt_pressed:
+                if seq != self._trigger_seq or not self._hover_hotkey_active:
                     return
                 self._active_mode = "hover"
 
@@ -162,7 +335,7 @@ class InPlaceTranslateController:
             return
 
         with self._lock:
-            if seq != self._trigger_seq or not self._alt_pressed:
+            if seq != self._trigger_seq or not self._hover_hotkey_active:
                 return
             self._active_mode = "hover"
 
@@ -269,14 +442,51 @@ class InPlaceTranslateController:
         if self.overlay.is_visible:
             if not self._is_point_inside_overlay(x, y):
                 self._hide_overlay()
-                if self._alt_pressed:
+                if self._hover_hotkey_active:
                     self._schedule_hover_lookup(x, y)
             return
 
-        if self._alt_pressed and self.config.enable_alt_hover_mode and not self.paused:
+        if (
+            self._hover_hotkey_active
+            and self.config.enable_alt_hover_mode
+            and not self.paused
+        ):
             self._schedule_hover_lookup(x, y)
 
     def _on_mouse_click(self, x: int, y: int, button: mouse.Button, pressed: bool) -> None:
+        # 快捷键录制模式：允许录制鼠标侧键/中键，忽略左键右键以便点击弹窗按钮
+        if self._recording_hotkey:
+            mouse_key = normalize_pynput_mouse_button(button)
+            if mouse_key:
+                if pressed:
+                    self._record_key_down(mouse_key)
+                else:
+                    self._record_key_up(mouse_key)
+            return
+
+        # 支持鼠标侧键 / 中键作为悬停快捷键
+        mouse_key = normalize_pynput_mouse_button(button)
+        if mouse_key and mouse_key in self._hover_required_keys:
+            if pressed:
+                self._pressed_keys.add(mouse_key)
+                if (
+                    not self._hover_hotkey_active
+                    and self._hover_required_keys.issubset(self._pressed_keys)
+                ):
+                    self._hover_hotkey_active = True
+                    if not self.paused and self.config.enable_alt_hover_mode:
+                        self._schedule_hover_lookup(x, y)
+            else:
+                self._pressed_keys.discard(mouse_key)
+                if self._hover_hotkey_active and not self._hover_required_keys.issubset(
+                    self._pressed_keys
+                ):
+                    self._hover_hotkey_active = False
+                    self._cancel_hover_timer()
+                    if self._active_mode == "hover":
+                        self._hide_overlay()
+            return
+
         if button != mouse.Button.left:
             if pressed and self.overlay.is_visible:
                 self._hide_overlay()
@@ -321,27 +531,45 @@ class InPlaceTranslateController:
         if self.overlay.is_visible:
             self._hide_overlay()
 
-    def _is_alt_key(self, key: keyboard.Key | keyboard.KeyCode) -> bool:
-        return key in (keyboard.Key.alt, keyboard.Key.alt_l, keyboard.Key.alt_r, keyboard.Key.alt_gr)
-
     def _on_key_press(self, key: keyboard.Key | keyboard.KeyCode) -> None:
-        if self._is_alt_key(key):
-            if not self._alt_pressed:
-                self._alt_pressed = True
-                if not self.paused and self.config.enable_alt_hover_mode:
-                    self._schedule_hover_lookup(self._cursor_x, self._cursor_y)
+        norm = normalize_pynput_key(key)
+        if self._recording_hotkey:
+            if norm:
+                self._record_key_down(norm)
             return
 
-        # 按其他任意键（打字、Esc 等）立刻隐藏遮罩
+        if norm:
+            self._pressed_keys.add(norm)
+            if norm in self._hover_required_keys:
+                if (
+                    not self._hover_hotkey_active
+                    and self._hover_required_keys.issubset(self._pressed_keys)
+                ):
+                    self._hover_hotkey_active = True
+                    if not self.paused and self.config.enable_alt_hover_mode:
+                        self._schedule_hover_lookup(self._cursor_x, self._cursor_y)
+                return
+
+        # 按其他非悬停触发键（打字、Esc 等）立刻隐藏遮罩
         if self.overlay.is_visible:
             self._hide_overlay()
 
     def _on_key_release(self, key: keyboard.Key | keyboard.KeyCode) -> None:
-        if self._is_alt_key(key):
-            self._alt_pressed = False
-            self._cancel_hover_timer()
-            if self._active_mode == "hover":
-                self._hide_overlay()
+        norm = normalize_pynput_key(key)
+        if self._recording_hotkey:
+            if norm:
+                self._record_key_up(norm)
+            return
+
+        if norm:
+            self._pressed_keys.discard(norm)
+            if self._hover_hotkey_active and not self._hover_required_keys.issubset(
+                self._pressed_keys
+            ):
+                self._hover_hotkey_active = False
+                self._cancel_hover_timer()
+                if self._active_mode == "hover":
+                    self._hide_overlay()
 
 
 def _create_tray_icon_image(paused: bool = False) -> Image.Image:
@@ -405,10 +633,41 @@ def main() -> None:
     def on_reload_config(icon: pystray.Icon, item: pystray.MenuItem) -> None:
         new_cfg = load_config()
         controller.config = new_cfg
+        controller.update_hover_hotkey(new_cfg.hover_hotkey)
         controller.translator.reload_config(new_cfg)
         _safe_log(
-            f"[配置] 已热重载 config.json (prefer_ai={new_cfg.prefer_ai}, provider={new_cfg.llm_provider}, model={new_cfg.llm_model})"
+            f"[配置] 已热重载 config.json (hotkey={new_cfg.hover_hotkey}, prefer_ai={new_cfg.prefer_ai}, provider={new_cfg.llm_provider}, model={new_cfg.llm_model})"
         )
+
+    def on_open_hotkey_dialog(icon: pystray.Icon, item: pystray.MenuItem) -> None:
+        current_display, _ = format_hotkey_spec(
+            parse_hotkey_spec(controller.config.hover_hotkey)
+        )
+
+        def _save_hotkey(new_spec: str) -> None:
+            controller.update_hover_hotkey(new_spec)
+            save_config(controller.config)
+            _safe_log(f"[配置] 通过界面自定义悬停快捷键为: {new_spec}")
+
+        controller.start_hotkey_recording()
+        overlay.open_hotkey_dialog(
+            HotkeyDialogSpec(
+                current_hotkey=current_display,
+                on_save=_save_hotkey,
+                on_close=controller.stop_hotkey_recording,
+            )
+        )
+
+    def make_hotkey_setter(hotkey_spec: str):
+        def _setter(icon: pystray.Icon, item: pystray.MenuItem) -> None:
+            controller.update_hover_hotkey(hotkey_spec)
+            save_config(controller.config)
+            _safe_log(f"[配置] 悬停触发快捷键已切换为: {hotkey_spec}")
+        return _setter
+
+    def make_hotkey_checker(hotkey_spec: str):
+        target_set = parse_hotkey_spec(hotkey_spec)
+        return lambda item: parse_hotkey_spec(controller.config.hover_hotkey) == target_set
 
     def on_clear_ai_cache(icon: pystray.Icon, item: pystray.MenuItem) -> None:
         removed = controller.translator.clear_ai_cache()
@@ -449,9 +708,28 @@ def main() -> None:
                 checked=lambda item: controller.config.enable_selection_mode,
             ),
             pystray.MenuItem(
-                "Alt + 悬停原位覆盖",
+                "快捷键 + 悬停原位覆盖",
                 on_toggle_alt_hover,
                 checked=lambda item: controller.config.enable_alt_hover_mode,
+            ),
+            pystray.MenuItem(
+                "悬停触发快捷键",
+                pystray.Menu(
+                    pystray.MenuItem(
+                        "自定义录制快捷键...",
+                        on_open_hotkey_dialog,
+                    ),
+                    pystray.Menu.SEPARATOR,
+                    *[
+                        pystray.MenuItem(
+                            label,
+                            make_hotkey_setter(spec),
+                            checked=make_hotkey_checker(spec),
+                            radio=True,
+                        )
+                        for label, spec in HOVER_HOTKEY_PRESETS
+                    ],
+                ),
             ),
             pystray.MenuItem(
                 "AI 优先模式 (永久缓存)",
@@ -479,7 +757,7 @@ def main() -> None:
     tray.run_detached()
     _safe_log("InPlaceTranslate 已启动（托盘图标在右下角）：")
     _safe_log("  1. 划词/双击松手 -> 原位覆盖译文，移开/点击/滚轮即恢复")
-    _safe_log("  2. 按住 Alt + 鼠标悬停生词 -> 原位覆盖译文，松开 Alt 或移开即恢复")
+    _safe_log(f"  2. 按住 [{controller.config.hover_hotkey}] + 鼠标悬停生词 -> 原位覆盖译文，松开或移开即恢复")
     try:
         overlay.run_mainloop()
     finally:
